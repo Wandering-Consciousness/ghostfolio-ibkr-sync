@@ -1,5 +1,9 @@
 import logging
 import os
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 from SyncIBKR import SyncIBKR
 from pretty_print import pretty_print_table
@@ -24,6 +28,8 @@ ghost_account_names = os.environ.get("GHOST_ACCOUNT_NAME", "Interactive Brokers"
 ghost_currencies = os.environ.get("GHOST_CURRENCY", "USD").split(",")
 operations = os.environ.get("OPERATION", SYNCIBKR).split(",")
 ghost_ibkr_platforms = os.environ.get("GHOST_IBKR_PLATFORM", "").split(",")
+use_open_positions = os.environ.get("USE_OPEN_POSITIONS", "false").lower() == "true"
+open_positions_csv = os.environ.get("OPEN_POSITIONS_CSV", "Mindfind_Ghostfolio.csv")
 
 
 if __name__ == '__main__':
@@ -42,7 +48,9 @@ if __name__ == '__main__':
                          ghost_account_name, ghost_currency, ghost_ibkr_platform)
         if operations[i] == SYNCIBKR:
             logger.info("Starting sync for account %s: %s", i, ibkr_account_ids[i] if len(ibkr_account_ids) > i else "Unknown")
-            ghost.sync_ibkr()
+            if use_open_positions:
+                logger.info("OpenPositions mode enabled, CSV: %s", open_positions_csv)
+            ghost.sync_ibkr(use_open_positions=use_open_positions, open_positions_csv=open_positions_csv)
             logger.info("End sync")
         elif operations[i] == GET_ALL_ACTS:
             logger.info("Getting all activities")
