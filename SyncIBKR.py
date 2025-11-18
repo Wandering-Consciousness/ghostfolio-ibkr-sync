@@ -1,11 +1,15 @@
 import json
 import re
+import csv
+import os
 from datetime import datetime
-from typing import Optional
+from typing import Optional, List, Dict
+from collections import defaultdict
 
 import requests
 import yaml
 from ibflex import client, parser, FlexQueryResponse, BuySell, FlexStatement, Trade
+from ibflex.enums import AssetClass
 
 # Create logger
 import logging
@@ -106,8 +110,10 @@ def get_diff(old_acts, new_acts):
 
     for new_act in new_acts:
         if not is_act_present(new_act, old_acts, synced_acts_ids):
-            del new_act["figi"]
-            del new_act["ibkrSymbol"]
+            if "figi" in new_act:
+                del new_act["figi"]
+            if "ibkrSymbol" in new_act:
+                del new_act["ibkrSymbol"]
             diff.append(new_act)
     return diff
 
@@ -141,7 +147,160 @@ class SyncIBKR:
         # Extract the symbol mapping from the configuration
         self.symbol_mapping = config.get('symbol_mapping', {})
 
-    def sync_ibkr(self):
+    def parse_open_positions_csv(self, csv_file: str) -> List[Dict]:
+        """
+        Parse OpenPositions from IBKR CSV export.
+        Returns list of positions with symbol, quantity, markPrice, currency, etc.
+        """
+        positions = []
+
+        try:
+            with open(csv_file, 'r') as f:
+                reader = csv.reader(f)
+                rows = list(reader)
+
+                # Find the Open Positions section (starts with specific headers)
+                for i, row in enumerate(rows):
+                    if len(row) > 0 and row[0] == 'CurrencyPrimary' and i > 0:
+                        # Check if this is the OpenPositions header
+                        if 'AssetClass' in row and 'Symbol' in row and 'Quantity' in row:
+                            header = row
+                            # Parse positions rows
+                            for j in range(i+1, len(rows)):
+                                pos_row = rows[j]
+                                # Stop when we hit the Trades section or empty row
+                                if len(pos_row) < len(header) or pos_row[0] == 'ClientAccountID':
+                                    break
+
+                                try:
+                                    # Map row to dict
+                                    pos_dict = {}
+                                    for k, col in enumerate(header):
+                                        if k < len(pos_row):
+                                            pos_dict[col] = pos_row[k]
+
+                                    # Skip if essential fields missing
+                                    if not pos_dict.get('Symbol') or not pos_dict.get('Quantity'):
+                                        continue
+
+                                    asset_class = pos_dict.get('AssetClass', '')
+                                    # Skip options and CFDs for now (Ghostfolio doesn't support them well)
+                                    if asset_class in ['OPT', 'CFD']:
+                                        logger.info(f"Skipping {asset_class} position: {pos_dict.get('Symbol')}")
+                                        continue
+
+                                    positions.append({
+                                        'symbol': pos_dict.get('Symbol'),
+                                        'quantity': float(pos_dict.get('Quantity', 0)),
+                                        'markPrice': float(pos_dict.get('MarkPrice', 0)),
+                                        'positionValue': float(pos_dict.get('PositionValue', 0)),
+                                        'currency': pos_dict.get('CurrencyPrimary', 'USD'),
+                                        'assetClass': asset_class,
+                                        'cusip': pos_dict.get('CUSIP', ''),
+                                        'isin': pos_dict.get('ISIN', ''),
+                                        'description': pos_dict.get('Description', '')
+                                    })
+
+                                except (ValueError, KeyError) as e:
+                                    logger.warning(f"Error parsing position row: {e}")
+                                    continue
+
+                            break
+
+            logger.info(f"Parsed {len(positions)} open positions from CSV")
+            return positions
+
+        except Exception as e:
+            logger.error(f"Failed to parse open positions CSV: {e}")
+            return []
+
+    def reconcile_positions_with_trades(self, account_statement: FlexStatement,
+                                        open_positions_csv: str = None) -> List[Dict]:
+        """
+        Build position reconciliation based on OpenPositions data.
+        Returns activities needed to match current open positions.
+        """
+        activities = []
+
+        # If CSV provided, use it for OpenPositions
+        if open_positions_csv and os.path.exists(open_positions_csv):
+            actual_positions = self.parse_open_positions_csv(open_positions_csv)
+        elif account_statement.OpenPositions:
+            # Use OpenPositions from FlexStatement
+            actual_positions = []
+            for pos in account_statement.OpenPositions:
+                # Skip options - Ghostfolio doesn't support them
+                if pos.assetCategory in [AssetClass.OPTION, AssetClass.FUTUREOPTION,
+                                        AssetClass.OPTIONSONFUTURES, AssetClass.OPTIONSFUTURESSTYLE]:
+                    logger.info(f"Skipping options position: {pos.symbol}")
+                    continue
+
+                actual_positions.append({
+                    'symbol': pos.symbol,
+                    'quantity': float(pos.position),
+                    'markPrice': float(pos.markPrice),
+                    'positionValue': float(pos.positionValue),
+                    'currency': pos.currency,
+                    'assetClass': pos.assetCategory.value if hasattr(pos.assetCategory, 'value') else str(pos.assetCategory),
+                    'cusip': pos.cusip or '',
+                    'isin': pos.isin or '',
+                    'description': pos.description or ''
+                })
+        else:
+            logger.warning("No OpenPositions data available")
+            return []
+
+        logger.info(f"Reconciling against {len(actual_positions)} actual open positions")
+
+        # Create BUY transactions for each open position
+        # Use recent date so it appears current
+        reconciliation_date = datetime.now().isoformat()
+
+        for pos in actual_positions:
+            # Get proper symbol for Ghostfolio
+            symbol = pos['symbol']
+            isin = pos.get('isin', '')
+            cusip = pos.get('cusip', '')
+
+            # Prefer ISIN for better symbol resolution
+            if isin:
+                final_symbol = isin
+            elif cusip and cusip in self.symbol_mapping:
+                final_symbol = self.symbol_mapping[cusip]
+            elif symbol in self.symbol_mapping:
+                final_symbol = self.symbol_mapping[symbol]
+            else:
+                # Clean up symbol
+                final_symbol = symbol.replace(' ', '-')
+
+            # Map symbol for non-US exchanges
+            if isin and isin in self.symbol_mapping:
+                final_symbol = self.symbol_mapping[isin]
+                logger.info(f"Transformed symbol {isin} into {final_symbol}")
+            elif cusip and cusip in self.symbol_mapping:
+                final_symbol = self.symbol_mapping[cusip]
+                logger.info(f"Transformed symbol {cusip} into {final_symbol}")
+
+            # Create BUY activity for the position
+            activity = {
+                'accountId': self.account_id,
+                'comment': f'OpenPosition reconciliation | {pos.get("description", "")}',
+                'currency': pos['currency'],
+                'dataSource': 'YAHOO',
+                'date': reconciliation_date,
+                'fee': 0,  # No fee for reconciliation
+                'quantity': abs(pos['quantity']),
+                'symbol': final_symbol,
+                'type': 'BUY',
+                'unitPrice': pos['markPrice'],
+            }
+
+            activities.append(activity)
+            logger.info(f"Reconciliation: BUY {pos['quantity']} {final_symbol} @ {pos['markPrice']} {pos['currency']}")
+
+        return activities
+
+    def sync_ibkr(self, use_open_positions: bool = False, open_positions_csv: str = None):
         logger.info("Fetching Query")
         response = client.download(self.ibkrtoken, self.ibkrquery)
         #logger.info("Parsing Query:\n%s", response)
@@ -161,36 +320,49 @@ class SyncIBKR:
             logger.info("Failed to retrieve account ID closing now")
             return
         self.set_cash_to_account(account_id, get_cash_amount_from_flex(account_statement))
-        for trade in account_statement.Trades:
-            if trade.openCloseIndicator is None:
-                logger.info("trade is not open or close (ignoring): %s", trade)
-            elif trade.openCloseIndicator.CLOSE:
-                date = datetime.strptime(str(trade.dateTime), date_format)
-                iso_format = date.isoformat()
-                symbol = self.get_symbol_for_trade(trade, data_source)
 
-                if trade.buySell == BuySell.BUY:
-                    buysell = "BUY"
-                elif trade.buySell == BuySell.SELL:
-                    buysell = "SELL"
-                else:
-                    logger.info("trade is not buy or sell (ignoring): %s", trade)
+        # Choose sync strategy
+        if use_open_positions:
+            logger.info("Using OpenPositions reconciliation mode")
+            activities = self.reconcile_positions_with_trades(account_statement, open_positions_csv)
+        else:
+            logger.info("Using traditional trade history mode")
+            for trade in account_statement.Trades:
+                # Skip options contracts - Ghostfolio doesn't support them
+                if trade.assetCategory in [AssetClass.OPTION, AssetClass.FUTUREOPTION,
+                                           AssetClass.OPTIONSONFUTURES, AssetClass.OPTIONSFUTURESSTYLE]:
+                    logger.info("Skipping options contract: %s (assetCategory: %s)", trade.symbol, trade.assetCategory)
                     continue
 
-                activities.append({
-                    "accountId": account_id,
-                    "comment": f"tradeID={trade.tradeID}",
-                    "currency": trade.currency,
-                    "dataSource": data_source,
-                    "date": iso_format,
-                    "fee": abs(float(trade.ibCommission)),
-                    "quantity": abs(float(trade.quantity)),
-                    "symbol": symbol.replace(" ", "-"),
-                    "type": buysell,
-                    "unitPrice": float(trade.tradePrice),
-                    "figi": trade.figi,
-                    "ibkrSymbol": self.symbol_mapping[trade.symbol] if trade.symbol in self.symbol_mapping else trade.symbol
-                })
+                if trade.openCloseIndicator is None:
+                    logger.info("trade is not open or close (ignoring): %s", trade)
+                elif trade.openCloseIndicator.CLOSE:
+                    date = datetime.strptime(str(trade.dateTime), date_format)
+                    iso_format = date.isoformat()
+                    symbol = self.get_symbol_for_trade(trade, data_source)
+
+                    if trade.buySell == BuySell.BUY:
+                        buysell = "BUY"
+                    elif trade.buySell == BuySell.SELL:
+                        buysell = "SELL"
+                    else:
+                        logger.info("trade is not buy or sell (ignoring): %s", trade)
+                        continue
+
+                    activities.append({
+                        "accountId": account_id,
+                        "comment": f"tradeID={trade.tradeID}",
+                        "currency": trade.currency,
+                        "dataSource": data_source,
+                        "date": iso_format,
+                        "fee": abs(float(trade.ibCommission)),
+                        "quantity": abs(float(trade.quantity)),
+                        "symbol": symbol.replace(" ", "-"),
+                        "type": buysell,
+                        "unitPrice": float(trade.tradePrice),
+                        "figi": trade.figi,
+                        "ibkrSymbol": self.symbol_mapping[trade.symbol] if trade.symbol in self.symbol_mapping else trade.symbol
+                    })
 
         diff = get_diff(self.get_all_acts_for_account(), activities)
         if len(diff) == 0:
@@ -394,22 +566,27 @@ class SyncIBKR:
             logger.info("No activities to delete")
             return True
 
+        logger.info(f"Found {len(acts)} activities to delete")
         url = f"{self.ghost_host}/api/v1/order"
 
         payload = {}
         headers = {
             'Authorization': f"Bearer {self.ghost_token}",
         }
+        account_id = self.create_or_get_IBKR_accountId()
+        logger.info(f"Deleting all activities for account: {account_id}")
         try:
             response = requests.request("DELETE",
                                         url,
                                         headers=headers,
-                                        params={"accounts": self.create_or_get_IBKR_accountId()},
+                                        params={"accounts": account_id},
                                         data=payload)
         except Exception as e:
-            logger.info(e)
+            logger.error(f"Error during delete: {e}")
             return False
 
+        logger.info(f"Delete response status: {response.status_code}")
+        logger.info(f"Delete response body: {response.text}")
         return response.status_code == 200
 
     def get_all_acts_for_account(self, account_id: str = None, range: str = None, symbol: str = None):

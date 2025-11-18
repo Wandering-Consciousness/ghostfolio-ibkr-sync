@@ -12,6 +12,14 @@ Sync your Ghostfolio with IBKR
 ## Setup
 
 ### IBKR
+
+#### Sync Modes
+
+This tool supports two sync modes:
+
+**1. Trade History Mode (Default)**
+Syncs based on historical trades from the Flex Query.
+
 **Important**:  When you configure your Flex Query give it:
 * Account Information: Currency
 * Cash Report: Currency, Ending Cash
@@ -21,6 +29,25 @@ Follow this guide to configure your Flex Queries in your Interactive Brokers acc
 [https://portfellow.com/how-to-configure-ib-import](https://portfellow.com/how-to-configure-ib-import)
 
 **Important: If you dont want ghostfolio-sync to sync everything everytime and make it quicker, just set a shorter window for the query. Keep in mind that what was not synced by ghostfolio-sync in that period of time will be lost (ie when the window moves and content was not uploaded to ghostfolio). This can be avoided at the cost of a longer window of time and longer sync**
+
+**2. OpenPositions Reconciliation Mode (Recommended for Swing Traders)**
+For users with swing trading positions or holdings older than the Flex Query window (365 days max), use this mode to sync based on actual current positions.
+
+Configure your Flex Query with:
+* Account Information: Currency
+* Cash Report: Currency, Ending Cash
+* Open Positions: All fields
+* Export the query as CSV
+
+Set these environment variables:
+* `USE_OPEN_POSITIONS=true`
+* `OPEN_POSITIONS_CSV=your_exported_file.csv` (default: Mindfind_Ghostfolio.csv)
+
+This mode:
+- Creates reconciliation BUY activities for all current open positions
+- Uses current mark prices from IBKR
+- Skips options contracts and CFDs (not supported by Ghostfolio)
+- Perfect for portfolios with positions opened beyond the Flex Query date range
 
 ### Ghostfolio
 * Take note of your user **KEY** (generated upon user creation and used to login to Ghostfolio)
@@ -58,6 +85,8 @@ You can specify the symbol mappings in `mapping.yaml` and you do not need to reb
 |**GHOST_HOST**   |Yes| (optional) Ghostfolio Host, only add if using custom ghostfolio |
 |**GHOST_CURRENCY**   |Yes| (optional) Ghostfolio Account Currency, only applied if the account doesn't exist |
 |**GHOST_IBKR_PLATFORM**  |Yes| (optional) For self-hosted, specify the Platform ID |
+|**USE_OPEN_POSITIONS**  |No| (optional) Set to `true` to enable OpenPositions reconciliation mode |
+|**OPEN_POSITIONS_CSV**  |No| (optional) Path to CSV export file from IBKR (default: Mindfind_Ghostfolio.csv) |
 |**CRON**  |No| (optional) To run on a [Cron Schedule](https://crontab.guru/) |
 |**OPERATION**  |Yes| (optional) SYNCIBKR (default) or DELETEALL (will erase all operations of all accounts) |
 

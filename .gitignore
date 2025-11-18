@@ -130,3 +130,7 @@ dmypy.json
 venv
 .idea
 .DS_Store
+
+# IBKR Flex Query exports (contain sensitive data)
+*.csv
+*.xml
